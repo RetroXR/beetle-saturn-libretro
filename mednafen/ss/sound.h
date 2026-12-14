@@ -51,6 +51,10 @@ void SOUND_SetClockRatio(uint32_t ratio); // Ratio between SH-2 clock and 68K cl
  * matches the C-ABI convention used by vdp1.c and smpc_iodevice.h. */
 int32_t SOUND_Update(int32_t timestamp);
 void SOUND_AdjustTS(const int32_t delta);
+/* The timestamp the sound side last ran to, for a savestate taken inside a
+ * video frame (it is 0 at every frame edge). */
+int32_t SOUND_GetLastTS(void);
+void SOUND_SetLastTS(int32_t ts);
 void SOUND_StateAction(StateMem *sm, const unsigned load, const bool data_only);
 
 uint16_t SOUND_Read16(uint32_t A);

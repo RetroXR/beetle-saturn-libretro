@@ -55,6 +55,7 @@
 #include "disc.h"
 #include "link_sci.h"
 #include "mednafen/ss/sci_link.h"
+#include "mednafen/state.h"
 
 #define MEDNAFEN_CORE_NAME                   "Beetle Saturn"
 #define MEDNAFEN_CORE_VERSION                "v1.32.1"
@@ -70,6 +71,7 @@
 #define MEDNAFEN_CORE_GEOMETRY_MAX_W         704
 #define MEDNAFEN_CORE_GEOMETRY_MAX_H         576
 #define FB_WIDTH                             MEDNAFEN_CORE_GEOMETRY_MAX_W
+#define FB_HEIGHT                            MEDNAFEN_CORE_GEOMETRY_MAX_H
 
 struct retro_perf_callback perf_cb;
 retro_get_cpu_features_t perf_get_cpu_features_cb = NULL;
@@ -101,6 +103,8 @@ static unsigned game_width = 0;
 static unsigned game_height = 0;
 
 static unsigned h_mask = 0;
+/* beetle_saturn_link_cable: the SCI exists and the port is attached. */
+static bool link_cable_wanted = true;
 static unsigned first_sl = 0;
 static unsigned last_sl = 239;
 static unsigned first_sl_pal = 0;
@@ -328,7 +332,7 @@ void retro_init(void)
 void retro_reset(void)
 {
    SS_Reset(true);
-   link_sci_reanchor();
+   link_sci_reset();
 }
 
 bool retro_load_game_special(unsigned type, const struct retro_game_info *info, size_t num)
@@ -462,19 +466,16 @@ static void check_variables(bool startup)
    }
 
    /* Not restart-time. Off is stock Mednafen's SCI: registers read zero and
-    * writes vanish, which is what every session before the cable saw. */
+    * writes vanish, which is what every session before the cable saw, and the
+    * port is not attached. A change while running attaches or detaches at the
+    * top of retro_run, where this is called. */
    var.key = "beetle_saturn_link_cable";
    var.value = NULL;
-   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
-      SS_SCI_SetEnabled(strcmp(var.value, "disabled") != 0);
-   else
-      SS_SCI_SetEnabled(true);
-
-   /* Not restart-time either; netplay pins it on. See link_sci.c. */
-   var.key = "beetle_saturn_link_frame_edges";
-   var.value = NULL;
-   link_sci_set_frame_edges(environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value
-         && !strcmp(var.value, "enabled"));
+   link_cable_wanted = !(environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value
+         && !strcmp(var.value, "disabled"));
+   SS_SCI_SetEnabled(link_cable_wanted);
+   if (!startup)
+      link_sci_enable(link_cable_wanted);
 
    var.key = "beetle_saturn_region";
    var.value = NULL;
@@ -1345,14 +1346,10 @@ bool retro_load_game(const struct retro_game_info *info)
    if (MDFNI_LoadGame(retro_cd_path) == false)
       return false;
 
-   /* The Link Cable. Attached whether or not anything is ever cabled: an
-    * unjoined port bounds nobody, so the core has one code path and still
-    * runs alone. */
-   {
-      static struct retro_link_interface link;
-      if (environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link))
-         link_sci_attach(&link, 0);
-   }
+   /* The Link Cable, now that the region gives its clock. Attached whether
+    * or not anything is ever cabled: an unjoined port bounds nobody. */
+   if (link_sci_init(environ_cb))
+      link_sci_enable(link_cable_wanted);
 
    // MDFN_LoadGameCheats() was called here previously, but MDFNI_LoadGame
    // already invokes it at the end of its success path. The duplicate
@@ -1416,7 +1413,7 @@ void retro_unload_game(void)
          (unsigned long long)SH2JIT_NativeCount, (unsigned long long)SH2JIT_ChainCount, (unsigned long long)SH2JIT_FallbackCount,
          100.0 * SH2JIT_NativeCount / (double)(SH2JIT_NativeCount + SH2JIT_FallbackCount + 1),
          SH2JIT_NativeCount / (double)(SH2JIT_ChainCount + 1));
-   link_sci_detach();
+   link_sci_enable(false);
 
    if(!MDFNGameInfo)
       return;
@@ -1537,49 +1534,50 @@ static MDFN_Surface *acquire_lent_surface(unsigned linevisfirst)
    return &lent_surf;
 }
 
-void retro_run(void)
+/* The picture's size from the finished frame's line widths: tells the
+ * frontend when it changes, and returns the columns cropped on the left. */
+static unsigned apply_geometry(const int32_t *rects, unsigned linevisfirst, unsigned linevislast)
 {
-   bool updated = false;
    bool hires_h_mode;
    unsigned overscan_mask;
-   unsigned linevisfirst, linevislast;
-   // width/height/game_width/game_height are file-scope statics now;
-   // see comment near their declaration. The previous function-local
-   // statics persisted across retro_unload_game / retro_load_game and
-   // could prevent a needed SET_GEOMETRY when a new game happened to
-   // start with the same dimensions as the previous one.
 
-   // Decide once, up front, whether this retro_run is a run-ahead
-   // simulation pass (video disabled => the frame will be discarded).
-   // The decision is used in two places: by MDFN_MidSync to decide
-   // whether to re-poll input mid-frame (skip on sim frames so the
-   // simulated input timeline matches the eventual visible frame's
-   // timeline), and by the BRAM / cart-NV flush block at the bottom
-   // of this function to skip disk writes during simulation.
+   hires_h_mode  = (rects[0] == 704) ? true : false;
+   overscan_mask = (h_mask >> 1) << hires_h_mode;
+   cur_width     = rects[0] - (h_mask << hires_h_mode);
+   cur_height    = (linevislast + 1 - linevisfirst) << PrevInterlaced;
+
+   if (cur_width != game_width || cur_height != game_height)
    {
-      int av_enable = 0x3; /* default: video + audio enabled */
-      if (environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av_enable))
-         current_frame_is_sim = !(av_enable & 1);
-      else
-         current_frame_is_sim = false;
+      struct retro_system_av_info av_info;
+
+      // Change frontend resolution using base width/height (+ overscan adjustments).
+      // This avoids inconsistent frame scales when game switches between interlaced and non-interlaced modes.
+      av_info.geometry.base_width    = 352 - h_mask;
+      av_info.geometry.base_height   = linevislast + 1 - linevisfirst;
+      av_info.geometry.max_width     = MEDNAFEN_CORE_GEOMETRY_MAX_W;
+      av_info.geometry.max_height    = MEDNAFEN_CORE_GEOMETRY_MAX_H;
+      av_info.geometry.aspect_ratio  = 352.0f / ((is_pal) ? 256.0f : 240.0f);
+      av_info.geometry.aspect_ratio *= 6.0f / 7.0f;
+
+      /* Corrections for croppings */
+      av_info.geometry.aspect_ratio *= ((is_pal) ? 288.0f : 240.0f) / av_info.geometry.base_height;
+      av_info.geometry.aspect_ratio /= 352.0f / (352 - h_mask);
+
+      environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &av_info);
+
+      game_width  = cur_width;
+      game_height = cur_height;
+
+      input_set_geometry(cur_width, cur_height);
    }
 
-   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
-      check_variables(false);
+   return overscan_mask;
+}
 
-   linevisfirst = is_pal ? first_sl_pal : first_sl;
-   linevislast  = is_pal ? last_sl_pal : last_sl;
-
-   // Keep the counters at 0 so that they don't display a bogus
-   // value if this option is enabled later on
-   frame_count = 0;
-
-   input_poll_cb();
-
-   if (libretro_supports_bitmasks)
-      input_update_with_bitmasks(input_state_cb);
-   else
-      input_update(input_state_cb);
+/* One video frame, its picture and its sound: the core with no link port. */
+static void run_frame(unsigned linevisfirst, unsigned linevislast)
+{
+   unsigned overscan_mask;
 
    // rects is 2.3KB; previously declared 'static' for no good reason
    // (it's fully written by Emulate each frame). Plain stack-local now.
@@ -1604,9 +1602,7 @@ void retro_run(void)
 
    EmulateSpecStruct *espec = (EmulateSpecStruct*)&spec;
 
-   link_sci_frame_begin();
    Emulate(espec);
-   link_sci_frame_end();
 
    /* Before the deinterlacer clears it: next frame's lend decision. */
    last_frame_interlaced = spec.InterlaceOn;
@@ -1651,35 +1647,7 @@ void retro_run(void)
    const uint32_t *pix = surf->pixels;
    size_t pitch        = FB_WIDTH * sizeof(uint32_t);
 
-   hires_h_mode  = (rects[0] == 704) ? true : false;
-   overscan_mask = (h_mask >> 1) << hires_h_mode;
-   cur_width     = rects[0] - (h_mask << hires_h_mode);
-   cur_height    = (linevislast + 1 - linevisfirst) << PrevInterlaced;
-
-   if (cur_width != game_width || cur_height != game_height)
-   {
-      struct retro_system_av_info av_info;
-
-      // Change frontend resolution using base width/height (+ overscan adjustments).
-      // This avoids inconsistent frame scales when game switches between interlaced and non-interlaced modes.
-      av_info.geometry.base_width    = 352 - h_mask;
-      av_info.geometry.base_height   = linevislast + 1 - linevisfirst;
-      av_info.geometry.max_width     = MEDNAFEN_CORE_GEOMETRY_MAX_W;
-      av_info.geometry.max_height    = MEDNAFEN_CORE_GEOMETRY_MAX_H;
-      av_info.geometry.aspect_ratio  = 352.0f / ((is_pal) ? 256.0f : 240.0f);
-      av_info.geometry.aspect_ratio *= 6.0f / 7.0f;
-
-      /* Corrections for croppings */
-      av_info.geometry.aspect_ratio *= ((is_pal) ? 288.0f : 240.0f) / av_info.geometry.base_height;
-      av_info.geometry.aspect_ratio /= 352.0f / (352 - h_mask);
-
-      environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &av_info);
-
-      game_width  = cur_width;
-      game_height = cur_height;
-
-      input_set_geometry(cur_width, cur_height);
-   }
+   overscan_mask = apply_geometry(rects, linevisfirst, linevislast);
 
    if (lent)
    {
@@ -1699,6 +1667,204 @@ void retro_run(void)
       video_cb(fb, game_width, game_height, pitch);
    }
    audio_batch_cb((int16_t*)&IBuffer, spec.SoundBufSize);
+}
+
+/* ── a retro_run with the link port attached ───────────────────────────────
+ *
+ * Every retro_run runs the same span of emulated time (SS_LinkSpan), ending at
+ * the link port's frame-end tick, not at a video frame: a Saturn's frames vary
+ * with interlace, resolution and region, and two linked consoles must reach
+ * every frame edge together. So a video frame may begin in one retro_run and
+ * end in the next. Frames draw into surf, never into a frontend's lent buffer,
+ * and each one finished is copied out to link_shown, which is what every
+ * retro_run shows: the last finished frame. A savestate between two runs holds
+ * the open frame's rows and the picture shown (SS_LinkVideoStateAction). */
+static EmulateSpecStruct link_spec;
+static int32_t           link_rects[MEDNAFEN_CORE_GEOMETRY_MAX_H];
+static uint32_t         *link_shown;
+static unsigned          link_shown_w;
+static unsigned          link_shown_h;
+
+extern uint32_t IBufferCount;
+
+static void link_finished_frame(unsigned linevisfirst, unsigned linevislast)
+{
+   unsigned overscan_mask, y;
+   const uint32_t *pix;
+
+#ifdef NEED_DEINTERLACER
+   if (link_spec.InterlaceOn)
+   {
+      if (!PrevInterlaced)
+         Deinterlacer_ClearState(&deint);
+
+      Deinterlacer_Process(&deint, link_spec.surface, &link_spec.DisplayRect, link_spec.LineWidths, link_spec.InterlaceField);
+
+      {
+         const unsigned dt = Deinterlacer_GetType(&deint);
+         PrevInterlaced = (dt == DEINT_WEAVE
+                        || dt == DEINT_BOB_OFFSET
+                        || dt == DEINT_FASTMAD
+                        || dt == DEINT_OFF);
+      }
+
+      link_spec.InterlaceOn = false;
+      link_spec.InterlaceField = 0;
+   }
+   else
+      PrevInterlaced = false;
+#endif
+
+   overscan_mask = apply_geometry(link_rects, linevisfirst, linevislast);
+
+   if (!link_shown)
+      link_shown = (uint32_t*)calloc((size_t)FB_WIDTH * FB_HEIGHT, sizeof(uint32_t));
+   if (!link_shown || game_width > FB_WIDTH || game_height > FB_HEIGHT)
+      return;
+
+   pix = surf->pixels + surf->pitchinpix * (linevisfirst << PrevInterlaced) + overscan_mask;
+   for (y = 0; y < game_height; y++)
+      memcpy(link_shown + (size_t)y * FB_WIDTH, pix + (size_t)y * surf->pitchinpix,
+            game_width * sizeof(uint32_t));
+   link_shown_w = game_width;
+   link_shown_h = game_height;
+}
+
+static void run_linked(unsigned linevisfirst, unsigned linevislast)
+{
+   unsigned ret;
+
+   link_spec.surface    = surf;
+   link_spec.LineWidths = link_rects;
+
+   link_sci_run_begin();
+   do
+   {
+      ret = Emulate_Run(&link_spec);
+      if (ret & SS_RUN_FRAME)
+      {
+         audio_batch_cb((int16_t*)&IBuffer, link_spec.SoundBufSize);
+         link_spec.SoundBufSize = 0;
+         link_finished_frame(linevisfirst, linevislast);
+      }
+      else
+      {
+         /* Stopped inside the frame: its sound so far goes out now. */
+         audio_batch_cb((int16_t*)&IBuffer, IBufferCount);
+         IBufferCount = 0;
+      }
+      /* With the port detached (a frame left open by the last linked run),
+       * the run ends with the frame. */
+   } while (!(ret & SS_RUN_STOPPED) && (link_sci_attached() || !(ret & SS_RUN_FRAME)));
+   link_sci_run_end();
+
+   if (link_shown && link_shown_w && link_shown_h)
+      video_cb(link_shown, link_shown_w, link_shown_h, FB_WIDTH * sizeof(uint32_t));
+   else
+      video_cb(NULL, game_width, game_height, FB_WIDTH * sizeof(uint32_t));
+}
+
+/* LINKVID: the open frame's rows and line widths, and the picture shown. Only
+ * while the port is attached, the only time a frame is left open. */
+void SS_LinkVideoStateAction(void *sm_arg, unsigned load)
+{
+   StateMem *sm = (StateMem*)sm_arg;
+   uint8_t interlace_on, interlace_field;
+   int32_t rect_x, rect_y, rect_w, rect_h;
+   uint32_t shown_w, shown_h;
+
+   if (!link_sci_attached() || !surf)
+      return;
+   if (!link_shown)
+      link_shown = (uint32_t*)calloc((size_t)FB_WIDTH * FB_HEIGHT, sizeof(uint32_t));
+   if (!link_shown)
+      return;
+
+   interlace_on    = link_spec.InterlaceOn ? 1 : 0;
+   interlace_field = (uint8_t)link_spec.InterlaceField;
+   rect_x          = link_spec.DisplayRect.x;
+   rect_y          = link_spec.DisplayRect.y;
+   rect_w          = link_spec.DisplayRect.w;
+   rect_h          = link_spec.DisplayRect.h;
+   shown_w         = link_shown_w;
+   shown_h         = link_shown_h;
+   {
+      SFORMAT VidRegs[] =
+      {
+         SFVARN(interlace_on, "interlace_on"),
+         SFVARN(interlace_field, "interlace_field"),
+         SFVARN(rect_x, "rect_x"),
+         SFVARN(rect_y, "rect_y"),
+         SFVARN(rect_w, "rect_w"),
+         SFVARN(rect_h, "rect_h"),
+         SFPTR32N((uint32_t*)link_rects, MEDNAFEN_CORE_GEOMETRY_MAX_H, "rects"),
+         SFPTR32N(surf->pixels, FB_WIDTH * FB_HEIGHT, "drawn"),
+         SFVARN(shown_w, "shown_w"),
+         SFVARN(shown_h, "shown_h"),
+         SFPTR32N(link_shown, FB_WIDTH * FB_HEIGHT, "shown"),
+         SFEND
+      };
+
+      if (!MDFNSS_StateAction(sm, load, false, VidRegs, "LINKVID", true) || !load)
+         return;
+   }
+
+   link_spec.InterlaceOn      = interlace_on != 0;
+   link_spec.InterlaceField   = interlace_field;
+   link_spec.DisplayRect.x    = rect_x;
+   link_spec.DisplayRect.y    = rect_y;
+   link_spec.DisplayRect.w    = rect_w;
+   link_spec.DisplayRect.h    = rect_h;
+   link_shown_w = shown_w <= FB_WIDTH ? shown_w : 0;
+   link_shown_h = shown_h <= FB_HEIGHT ? shown_h : 0;
+}
+
+void retro_run(void)
+{
+   bool updated = false;
+   unsigned linevisfirst, linevislast;
+   // width/height/game_width/game_height are file-scope statics now;
+   // see comment near their declaration. The previous function-local
+   // statics persisted across retro_unload_game / retro_load_game and
+   // could prevent a needed SET_GEOMETRY when a new game happened to
+   // start with the same dimensions as the previous one.
+
+   // Decide once, up front, whether this retro_run is a run-ahead
+   // simulation pass (video disabled => the frame will be discarded).
+   // The decision is used in two places: by MDFN_MidSync to decide
+   // whether to re-poll input mid-frame (skip on sim frames so the
+   // simulated input timeline matches the eventual visible frame's
+   // timeline), and by the BRAM / cart-NV flush block at the bottom
+   // of this function to skip disk writes during simulation.
+   {
+      int av_enable = 0x3; /* default: video + audio enabled */
+      if (environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av_enable))
+         current_frame_is_sim = !(av_enable & 1);
+      else
+         current_frame_is_sim = false;
+   }
+
+   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
+      check_variables(false);
+
+   linevisfirst = is_pal ? first_sl_pal : first_sl;
+   linevislast  = is_pal ? last_sl_pal : last_sl;
+
+   // Keep the counters at 0 so that they don't display a bogus
+   // value if this option is enabled later on
+   frame_count = 0;
+
+   input_poll_cb();
+
+   if (libretro_supports_bitmasks)
+      input_update_with_bitmasks(input_state_cb);
+   else
+      input_update(input_state_cb);
+
+   if (link_sci_attached() || SS_FrameOpen())
+      run_linked(linevisfirst, linevislast);
+   else
+      run_frame(linevisfirst, linevislast);
 
    //
    // Periodic Backup-RAM / cart-NV flush, moved out of Emulate().
@@ -2046,10 +2212,7 @@ bool retro_unserialize(const void *data, size_t size)
    st.malloced       = 0;
    st.initial_malloc = 0;
 
-   if (!MDFNSS_LoadSM(&st, MEDNAFEN_CORE_VERSION_NUMERIC))
-      return false;
-   link_sci_reanchor();
-   return true;
+   return MDFNSS_LoadSM(&st, MEDNAFEN_CORE_VERSION_NUMERIC) != 0;
 }
 
 void *retro_get_memory_data(unsigned type)

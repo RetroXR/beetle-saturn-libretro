@@ -42,6 +42,10 @@ void VDP2REND_Kill(void) MDFN_COLD;
 void VDP2REND_GetGunXTranslation(const bool clock28m, int32_t* sn, int32_t* on, int32_t* d);
 void VDP2REND_StartFrame(struct EmulateSpecStruct* espec, const bool clock28m, const int SurfInterlaceField);
 void VDP2REND_EndFrame(void);
+/* A video frame a savestate was taken inside: where the renderer stood after
+ * every queued line was drawn, and the frame resumed there after a load. */
+void VDP2REND_GetFrame(uint32_t* next_out_line, uint8_t* prog_valid);
+void VDP2REND_ResumeFrame(struct EmulateSpecStruct* espec, uint32_t next_out_line, uint8_t prog_valid);
 void VDP2REND_Reset(bool powering_up) MDFN_COLD;
 void VDP2REND_SetDeinterlaceMode(unsigned mode) MDFN_COLD;
 

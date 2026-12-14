@@ -825,22 +825,11 @@ void SMPC_ProcessSlaveOffOn(void)
  }
 }
 
-int32_t SMPC_StartFrame(void)
+/* The rates the frame's clock divisor gives SMPC, the sound side, the CD
+ * block and the virtual ports. At every frame start, and again when a
+ * savestate taken inside a frame is loaded. */
+void SMPC_ApplyClockDivisor(void)
 {
- if(ResetPending)
- {
-  SS_Reset(false);
-
-  // TODO: Fix SMPC_Reset(false) instead ?
-  OREG[0x1F] = CMD_SYSRES;
- }
-
- if(PendingClockDivisor > 0)
- {
-  CurrentClockDivisor = PendingClockDivisor;
-  PendingClockDivisor = 0;
- }
-
  SMPC_ClockRatio = (1ULL << 32) * 4000000 * CurrentClockDivisor / MasterClock;
  SOUND_SetClockRatio((1ULL << 32) * 11289600 * CurrentClockDivisor / MasterClock);
  CDB_SetClockRatio((1ULL << 32) * 11289600 * CurrentClockDivisor / MasterClock);
@@ -866,6 +855,26 @@ int32_t SMPC_StartFrame(void)
    if(VirtualPorts[vp])
     VirtualPorts[vp]->vt->SetTSFreq(VirtualPorts[vp], ts_freq);
  }
+
+}
+
+int32_t SMPC_StartFrame(void)
+{
+ if(ResetPending)
+ {
+  SS_Reset(false);
+
+  // TODO: Fix SMPC_Reset(false) instead ?
+  OREG[0x1F] = CMD_SYSRES;
+ }
+
+ if(PendingClockDivisor > 0)
+ {
+  CurrentClockDivisor = PendingClockDivisor;
+  PendingClockDivisor = 0;
+ }
+
+ SMPC_ApplyClockDivisor();
 
  return CurrentClockDivisor;
 }

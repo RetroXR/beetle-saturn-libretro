@@ -1,0 +1,27 @@
+# A Saturn cabled to RetroArch's link test core on a saturn-sci port at
+# 1746818182 Hz, with the Saturn's NTSC span (29198260 ticks a run). The
+# test core sends a message every step; the Saturn takes each off the bus
+# after the advance whose grant passes its landing tick and drops it as a
+# payload it does not know, so its queue and the bus's are busy across the
+# save, the pull and the reset.
+#
+# Bind `ss` to mednafen_saturn_libretro.so, `disc` to an NTSC disc image,
+# `bios` to a folder holding sega_101.bin and mpr-17933.bin, and `test` to
+# link_test_libretro.so.
+system bios
+console 0 core=ss rom=disc
+console 1 core=test
+option 0 beetle_saturn_link_cable enabled
+option 0 beetle_saturn_netplay_deterministic enabled
+option 1 link_test_protocol_0 saturn-sci
+option 1 link_test_rate_0 1746818182
+option 1 link_test_fps 1746818182/29198260
+option 1 link_test_lookahead_0 4
+0 cable 0:0 1:0
+120 checkpoint early
+300 save mid
+300 checkpoint mid
+400 uncable 0:0
+460 cable 0:0 1:0
+520 reset 0
+600 end

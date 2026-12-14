@@ -93,6 +93,7 @@ void SMPC_ResetTS(void);
 
 void SMPC_ProcessSlaveOffOn(void);
 int32_t SMPC_StartFrame(void);
+void SMPC_ApplyClockDivisor(void);
 void SMPC_EndFrame(struct EmulateSpecStruct* espec, int32_t timestamp);
 void SMPC_TransformInput(void);
 void SMPC_UpdateInput(const int32_t time_elapsed);

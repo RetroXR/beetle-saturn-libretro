@@ -153,6 +153,13 @@ extern "C" {
  // padding slots stay at SS_EVENT_DISABLED_TS.
  enum { SS_EVENT__SIMD_COUNT = (SS_EVENT__COUNT + 3) & ~3 };
 
+ /* The link cable's deadline (see SS_LinkEvent in ss.c) lives in the first
+  * padding slot: outside SYNFIRST..SYNLAST, so RebaseTS, ForceEventUpdates
+  * and the savestate's event list leave it alone, but inside the
+  * min-reduction, so every run loop and the JIT stop for it. */
+ enum { SS_EVENT_LINK = SS_EVENT__COUNT };
+ typedef char ss_event_link_fits[((int)SS_EVENT_LINK < (int)SS_EVENT__SIMD_COUNT) ? 1 : -1];
+
  typedef sscpu_timestamp_t (*ss_event_handler)(const sscpu_timestamp_t timestamp);
 
  /* event_list_entry: layout-compatible POD shared with ss.c's events[]. */
@@ -231,6 +238,14 @@ extern "C" {
   * pass NULL explicitly. */
  bool InitCommon(const unsigned cpucache_emumode, const unsigned horrible_hacks, const unsigned cart_type, const unsigned smpc_area, const char* rom_dir, const char* main_fname, const struct STVGameInfo* sgi) MDFN_COLD;
  void Emulate(struct EmulateSpecStruct* espec_arg);
+ /* Emulate in pieces, for a link port that ends retro_run by emulated time:
+  * runs until VDP2 ends the video frame or the link driver stops the run
+  * (SS_LinkStop), and says which with SS_RUN_* bits. A frame stopped inside
+  * resumes on the next call, which must pass the same espec. */
+ enum { SS_RUN_FRAME = 1, SS_RUN_STOPPED = 2 };
+ unsigned Emulate_Run(struct EmulateSpecStruct* espec_arg);
+ /* A video frame has begun and not yet ended. */
+ bool SS_FrameOpen(void);
  void CloseGame(void) MDFN_COLD;
 
  /* Frontend-facing input-routing wrapper.  Callers should use this

@@ -12,8 +12,9 @@
  *
  * Timing rides on the CPU's own FRT/WDT deadline (FRT_WDT_NextTS), which every
  * run loop -- interpreter, cached interpreter and JIT -- already honours, so a
- * transfer completes on the cycle it is due however the CPU is being run. A
- * scheduler event of its own would have changed the savestate layout.
+ * transfer completes on the cycle it is due however the CPU is being run. The
+ * link driver meets the bus from the scheduler instead (SS_EVENT_LINK in ss.c),
+ * where both SH-2s stand at the same moment.
  */
 
 #include "sci_link.h"
@@ -333,15 +334,6 @@ static void SH7095_SCI_Update(SH7095* z)
   SH7095_RecalcPendingIntPEX(z);
   SH7095_SCI_DMAKick(z);
  }
-
- if(sci_drv && z == &CPU[0] && z->timestamp >= z->SCI.poll_ts)
- {
-  int32_t next = sci_drv->poll(z->timestamp);
-
-  if(next < 1)
-   next = 1;
-  z->SCI.poll_ts = z->timestamp + next;
- }
 }
 
 /* Cycles until the SCI next needs the CPU's attention, or `rt` if sooner. */
@@ -360,15 +352,6 @@ static INLINE int32_t SH7095_SCI_NextRT(const SH7095* z, int32_t rt)
    rt = d;
  }
 
- if(sci_drv && z == &CPU[0])
- {
-  int32_t d = z->SCI.poll_ts - z->timestamp;
-
-  if(d < 1)
-   d = 1;
-  if(d < rt)
-   rt = d;
- }
 
  return rt;
 }
@@ -567,7 +550,8 @@ static INLINE bool SH7095_SCI_PendingInt(const SH7095* z, unsigned* vecnum)
 void SS_SCI_SetDriver(const ss_sci_driver *drv)
 {
  sci_drv = drv;
- SS_SCI_KickPoll();
+ if(!drv)
+  events[SS_EVENT_LINK].event_time = SS_EVENT_DISABLED_TS;
 }
 
 void SS_SCI_SetEnabled(bool enabled)
@@ -578,18 +562,6 @@ void SS_SCI_SetEnabled(bool enabled)
 bool SS_SCI_Enabled(void)
 {
  return sci_enabled;
-}
-
-void SS_SCI_KickPoll(void)
-{
- SH7095* z = &CPU[0];
-
- if(z->timestamp == SS_EVENT_DISABLED_TS)
-  return;
-
- z->SCI.poll_ts = z->timestamp;
- SH7095_FRT_WDT_Update(z);
- SH7095_FRT_WDT_Recalc_NET(z);
 }
 
 uint32_t SS_SCI_FastestFrameMaster(unsigned cpu_mask)
@@ -612,11 +584,6 @@ uint32_t SS_SCI_FastestFrameMaster(unsigned cpu_mask)
  }
 
  return best;
-}
-
-int32_t SS_SCI_CPUTimestamp(unsigned cpu)
-{
- return CPU[cpu & 1].timestamp;
 }
 
 static void SH7095_SCI_ExtClock(SH7095* z, uint8_t value, bool hold_seen)

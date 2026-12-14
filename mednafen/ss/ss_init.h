@@ -87,7 +87,7 @@ extern uint32_t FMIsWriteable[FMISWRITEABLE_BITS / 32];
  *                most recent result).
  */
 extern int Running;
-extern ss_event_handler event_handlers[SS_EVENT__COUNT];
+extern ss_event_handler event_handlers[SS_EVENT__SIMD_COUNT];
 extern sscpu_timestamp_t next_event_ts;
 
 #ifdef __cplusplus

@@ -353,7 +353,7 @@ struct SH7095
   // Everything below is sh7095_sci.inc's; stock Mednafen had only the registers.
   uint8_t tx_state;	// SH7095_SCI_TX_*
   sscpu_timestamp_t tx_end;	// when the frame in TSR finishes, while shifting
-  sscpu_timestamp_t poll_ts;	// master only: the link driver's next rendezvous
+  sscpu_timestamp_t poll_ts;	// unused since the link driver moved to SS_EVENT_LINK; kept for the state layout
  } SCI;
  //
  //

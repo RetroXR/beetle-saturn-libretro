@@ -17,8 +17,8 @@
  * idle-high line, 0xFF, which is a console with nothing in its socket.
  *
  * Every timestamp crossing this interface is the calling CPU's own
- * sscpu_timestamp_t, rebased each frame like the rest of the emulator's. The
- * driver converts to its own monotonic clock with SS_LinkClock. */
+ * sscpu_timestamp_t, rebased each video frame like the rest of the
+ * emulator's. The driver converts to the port's clock with SS_LinkClock. */
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -37,6 +37,9 @@ typedef struct ss_sci_format
    uint8_t  frame;         /* SMR with the bits that shape a frame: CHR, PE, O/E, STOP */
    uint32_t bit_master;    /* one bit's time, in master-clock cycles */
 } ss_sci_format;
+
+/* A deadline that never comes (SS_EVENT_DISABLED_TS in ss.h). */
+#define SS_SCI_NO_DEADLINE ((int32_t)0x7FFFFFFF)
 
 typedef struct ss_sci_driver
 {
@@ -58,13 +61,16 @@ typedef struct ss_sci_driver
     * for the peer to clock it out. */
    void (*hold)(unsigned cpu, uint8_t value, bool armed, int32_t ts);
 
-   /* A register read. Lets a byte already off the wire land at the cycle it
-    * was due rather than at the next rendezvous. Must not block. */
+   /* A register read: lands what has been received and is due by `ts`. Never
+    * meets the bus. */
    void (*sync)(int32_t ts);
 
-   /* Master SH-2 only, at the deadline it asked for last time: meet the other
-    * console. Returns cycles until it wants calling again (> 0). */
-   int32_t (*poll)(int32_t ts);
+   /* The scheduler's link event, at a timestamp this returned before, with
+    * both SH-2s caught up to `ts`. The driver lands what is due, meets the bus
+    * once the run has reached its grant, ends the run with SS_LinkStop at the
+    * frame-end tick, and returns the timestamp it wants calling at next (> ts),
+    * or SS_SCI_NO_DEADLINE. */
+   int32_t (*deadline)(int32_t ts);
 } ss_sci_driver;
 
 /* Installed by the frontend glue; NULL detaches. */
@@ -82,32 +88,28 @@ bool SS_SCI_Enabled(void);
  * transfer took it; if it was not, the peer read the idle line and this end
  * still holds its byte for the next clock. Deciding that from what the peer
  * could see, rather than from what this end did, is what keeps both consoles
- * agreeing about every byte however their threads interleave. */
+ * agreeing about every byte. */
 void SS_SCI_Receive(unsigned cpu, uint8_t value, const ss_sci_format *fmt, bool hold_seen);
 
-/* Wake the master SH-2's rendezvous deadline to `ts` (e.g. after attaching). */
-void SS_SCI_KickPoll(void);
-
-/* The monotonic master-clock count at the calling CPU timestamp `ts`: frames
- * already emulated plus this one's progress. Never goes backwards within a
- * session; a state load or reset is the driver's business to re-anchor. */
+/* The port's clock, in master-clock cycles: video frames already emulated
+ * plus this one's progress at the calling CPU timestamp `ts`. Never goes
+ * backwards. */
 uint64_t SS_LinkClock(int32_t ts);
+/* The first CPU timestamp of the current video frame at which the port's
+ * clock has reached `tick`, or SS_SCI_NO_DEADLINE beyond its reach. */
+int32_t SS_LinkTimestamp(uint64_t tick);
 /* Master-clock cycles per CPU cycle this frame: 61 or 65, by resolution. */
 int32_t SS_ClockDiv(void);
-/* Master-clock cycles per second, for the bus's clock_rate. */
+/* Master-clock cycles per second, the port's clock rate. */
 uint64_t SS_LinkClockRate(void);
+/* The emulated time of every retro_run while the port is attached, in
+ * master-clock cycles: one progressive video frame of the region. */
+uint64_t SS_LinkSpan(void);
+/* Ends the run loop where it stands: the span is done. */
+void SS_LinkStop(void);
 /* The shortest frame, in master cycles, of any SH-2 whose port is enabled
- * (TE or RE) among the CPUs in `cpu_mask` (bit 0 master, bit 1 slave), or 0. A rendezvous horizon no longer than this
- * adds no delay: see SH7095_SCI_Announce. */
+ * (TE or RE) among the CPUs in `cpu_mask` (bit 0 master, bit 1 slave), or 0. */
 uint32_t SS_SCI_FastestFrameMaster(unsigned cpu_mask);
-/* The current timestamp of `cpu`, for a driver called from outside it. */
-int32_t SS_SCI_CPUTimestamp(unsigned cpu);
-
-/* Frame edges: every frame is SS_LinkFrameSpan() link ticks long and starts at
- * SS_LinkFrameBase(); see link_frame_edges in ss.c. */
-void SS_SetLinkFrameEdges(bool on);
-uint64_t SS_LinkFrameSpan(void);
-uint64_t SS_LinkFrameBase(void);
 
 /* The driver's own state, in the savestate's LINK section: a fixed-size blob
  * the driver packs and unpacks. Load returns false for a blob it did not write
@@ -116,6 +118,12 @@ uint64_t SS_LinkFrameBase(void);
 #define SS_LINK_STATE_BYTES 16384
 void SS_LinkDriverStateSave(uint8_t *blob);
 bool SS_LinkDriverStateLoad(const uint8_t *blob);
+
+/* The picture of a retro_run that ends inside a video frame: the frame's
+ * rows drawn so far and the last one finished, in the savestate's LINKVID
+ * section. Implemented by the libretro side (libretro.c), and saved only
+ * while the port is attached. */
+void SS_LinkVideoStateAction(void *sm, unsigned load);   /* StateMem *, from state.h */
 
 #ifdef __cplusplus
 }

@@ -1034,6 +1034,7 @@ static INLINE void BusRW_DB_CS3_u32_W1(const uint32_t A, uint32_t* DB)
 #include "vdp2.h"    /* VDP2_Update */
 #include "cdb.h"     /* CDB_Update */
 #include "sound.h"   /* SOUND_Update */
+#include "vdp2_render.h" /* VDP2REND_GetFrame, VDP2REND_ResumeFrame */
 #include "cart.h"    /* CART_GetEventHandler */
 #include "stvio.h"   /* STVIO_UpdateInput */
 #include "db.h"      /* CPUCACHE_EMUMODE_* */
@@ -1083,10 +1084,8 @@ static void ForceEventUpdates(const sscpu_timestamp_t timestamp)
  #pragma GCC optimize("O2,no-unroll-loops,no-peel-loops,no-crossjumping")
 #endif
 
-static NO_INLINE MDFN_HOT int32_t RunLoop_ICache(EmulateSpecStruct* espec)
+static NO_INLINE MDFN_HOT int32_t RunLoop_ICache(EmulateSpecStruct* espec, sscpu_timestamp_t eff_ts)
 {
-
- sscpu_timestamp_t eff_ts = 0;
 
  do
  {
@@ -1125,10 +1124,8 @@ static NO_INLINE MDFN_HOT int32_t RunLoop_ICache(EmulateSpecStruct* espec)
  return eff_ts;
 }
 
-static NO_INLINE MDFN_HOT int32_t RunLoop_NoICache(EmulateSpecStruct* espec)
+static NO_INLINE MDFN_HOT int32_t RunLoop_NoICache(EmulateSpecStruct* espec, sscpu_timestamp_t eff_ts)
 {
-
- sscpu_timestamp_t eff_ts = 0;
 
  do
  {
@@ -1180,10 +1177,8 @@ void SS_SH2JIT_Init(void)
 }
 
 /* Same loop with the master on the instruction JIT. */
-static NO_INLINE MDFN_HOT int32_t RunLoop_NoICache_JIT(EmulateSpecStruct* espec)
+static NO_INLINE MDFN_HOT int32_t RunLoop_NoICache_JIT(EmulateSpecStruct* espec, sscpu_timestamp_t eff_ts)
 {
-
- sscpu_timestamp_t eff_ts = 0;
 
  do
  {
@@ -1352,8 +1347,13 @@ void SS_SetPhysMemMap(uint32_t Astart, uint32_t Aend, uint16_t* ptr, uint32_t le
  * =================================================================== */
 
 int Running;
+/* Why the run loop stopped: VDP2 ended the video frame (SS_RequestMLExit), or
+ * the link port's span is done (SS_LinkStop); both can come at one timestamp. */
+static bool frame_exit;
+static bool link_exit;
+static sscpu_timestamp_t SS_LinkEvent(const sscpu_timestamp_t timestamp);
 __attribute__((aligned(16))) event_list_entry events[SS_EVENT__SIMD_COUNT];
-ss_event_handler event_handlers[SS_EVENT__COUNT];
+ss_event_handler event_handlers[SS_EVENT__SIMD_COUNT];
 sscpu_timestamp_t next_event_ts;
 
 /* NO_INLINE keeps the body out of any caller's no-unroll pragma scope
@@ -1402,7 +1402,7 @@ void InitEvents(void)
    events[i].event_time = 0;
  }
 
- for(i = 0; i < SS_EVENT__COUNT; i++)
+ for(i = 0; i < SS_EVENT__SIMD_COUNT; i++)
   event_handlers[i] = NULL;
 
  event_handlers[SS_EVENT_SH2_M_DMA] = &SH_DMA_EventHandler_M;
@@ -1424,6 +1424,7 @@ void InitEvents(void)
  event_handlers[SS_EVENT_CART] = CART_GetEventHandler();
 
  event_handlers[SS_EVENT_MIDSYNC] = MidSync;
+ event_handlers[SS_EVENT_LINK] = SS_LinkEvent;
  /*  */
  SS_SetEventNT(&events[SS_EVENT_MIDSYNC], SS_EVENT_DISABLED_TS);
 }
@@ -1504,6 +1505,7 @@ void SS_RequestEHLExit(void)
 
 void SS_RequestMLExit(void)
 {
+ frame_exit = true;
  Running = 0;
  next_event_ts = 0;
 }
@@ -1531,37 +1533,24 @@ extern uint32_t      IBufferCount;
 static struct EmulateSpecStruct* espec;
 static bool                      AllowMidSync;
 static int32_t                   cur_clock_div;
-
-/* Master-clock cycles in every frame already emulated. The link cable's
+/* Master-clock cycles in every video frame already emulated. The link port's
  * clock: CPU timestamps restart each frame and their unit changes with the
  * horizontal resolution (cur_clock_div is 61 or 65), master cycles do neither. */
 static uint64_t                  link_frame_base;
 
-/* Frame edges (beetle_saturn_link_frame_edges): every frame spans the same
- * number of link ticks, SS_LinkFrameSpan(), whatever the video mode made of it.
- * Netplay rolls a cabled pair back as one group, stopping both consoles at every
- * frame edge, and that is only one instant on the wire if every console's frame
- * N ends on the same tick. A Saturn frame does not: an interlaced field is a line
- * shorter than a progressive one, PAL is longer than NTSC, and the CPU overshoots
- * the end by an instruction or a block. So the link clock runs 1:1 with the
- * master clock through a frame and then jumps to the next edge; a frame is never
- * longer than the span, which is a fortieth of a second. Timing between two
- * consoles is exact within a frame and only the gap at its end has no length. */
-static bool                      link_frame_edges;
+/* A video frame that the link port's span ended inside (Emulate_Run). It
+ * resumes at frame_resume_ts on the next call, with the same espec. */
+static bool                      frame_open;
+static sscpu_timestamp_t         frame_resume_ts;
+/* Set by a savestate that left a frame open: the renderer has to be told
+ * where it stood before the frame resumes. */
+static bool                      frame_reload;
+static uint32_t                  frame_out_line;
+static uint8_t                   frame_prog_valid;
 
-void SS_SetLinkFrameEdges(bool on)
+bool SS_FrameOpen(void)
 {
- link_frame_edges = on;
-}
-
-uint64_t SS_LinkFrameSpan(void)
-{
- return (uint64_t)(EmulatedSS.MasterClock >> 32) / 40;
-}
-
-uint64_t SS_LinkFrameBase(void)
-{
- return link_frame_base;
+ return frame_open;
 }
 
 int32_t SS_ClockDiv(void)
@@ -1571,19 +1560,49 @@ int32_t SS_ClockDiv(void)
 
 uint64_t SS_LinkClock(int32_t ts)
 {
- uint64_t off;
-
  if(ts < 0)
   ts = 0;
- off = (uint64_t)ts * (uint64_t)SS_ClockDiv();
- if(link_frame_edges && off >= SS_LinkFrameSpan())
-  off = SS_LinkFrameSpan() - 1;
- return link_frame_base + off;
+ return link_frame_base + (uint64_t)ts * (uint64_t)SS_ClockDiv();
+}
+
+int32_t SS_LinkTimestamp(uint64_t tick)
+{
+ const uint64_t div = (uint64_t)SS_ClockDiv();
+ uint64_t ts;
+
+ if(tick <= link_frame_base)
+  return 0;
+ ts = (tick - link_frame_base + div - 1) / div;
+ return (ts >= (uint64_t)SS_EVENT_DISABLED_TS) ? SS_EVENT_DISABLED_TS - 1 : (int32_t)ts;
 }
 
 uint64_t SS_LinkClockRate(void)
 {
  return (uint64_t)(EmulatedSS.MasterClock >> 32);
+}
+
+/* One progressive video frame: 263 lines (NTSC) or 313 (PAL) of 455 * 4 CPU
+ * cycles at 61 master cycles each (352 dots) -- 427 * 4 at 65 (320 dots) is
+ * the same 111020. Interlaced frames, other resolutions and the CPU's last
+ * instruction make video frames vary; the span never does. */
+uint64_t SS_LinkSpan(void)
+{
+ return (uint64_t)(is_pal ? 313 : 263) * 111020;
+}
+
+void SS_LinkStop(void)
+{
+ link_exit = true;
+ Running = 0;
+ next_event_ts = 0;
+}
+
+/* The link driver's deadline (SS_EVENT_LINK), with both SH-2s caught up. */
+static sscpu_timestamp_t SS_LinkEvent(const sscpu_timestamp_t timestamp)
+{
+ if(!sci_drv || !sci_drv->deadline)
+  return SS_EVENT_DISABLED_TS;
+ return sci_drv->deadline(timestamp);
 }
 
 static INLINE void UpdateSMPCInput(const sscpu_timestamp_t timestamp)
@@ -1628,12 +1647,8 @@ sscpu_timestamp_t MidSync(const sscpu_timestamp_t timestamp)
  return SS_EVENT_DISABLED_TS;
 }
 
-void Emulate(struct EmulateSpecStruct* espec_arg)
+static void Emulate_BeginFrame(void)
 {
- int32_t end_ts;
- unsigned c;
-
- espec = espec_arg;
  AllowMidSync = setting_midsync;
 
  cur_clock_div = SMPC_StartFrame();
@@ -1643,22 +1658,15 @@ void Emulate(struct EmulateSpecStruct* espec_arg)
  espec->SoundBufSize = 0;
  espec->MasterCycles = 0;
 
- SH2_InterleaveQuantum = setting_sh2_interleave;
- SH2_FastDMAEvents = (setting_sh2_interleave != 0);
- if (NeedEmuICache)
-  end_ts = RunLoop_ICache(espec);
- else
-  {
-   if(setting_sh2_jit && SH2JIT_Available())
-    end_ts = RunLoop_NoICache_JIT(espec);
-   else
-    end_ts = RunLoop_NoICache(espec);
-  }
- assert(end_ts >= 0);
+ frame_open = true;
+ frame_resume_ts = 0;
+}
 
+static void Emulate_EndFrame(const int32_t end_ts)
+{
  ForceEventUpdates(end_ts);
 
- link_frame_base += link_frame_edges ? SS_LinkFrameSpan() : (uint64_t)end_ts * (uint64_t)SS_ClockDiv();
+ link_frame_base += (uint64_t)end_ts * (uint64_t)SS_ClockDiv();
 
  SMPC_EndFrame(espec, end_ts);
 
@@ -1679,7 +1687,6 @@ void Emulate(struct EmulateSpecStruct* espec_arg)
  /* AdjustTS(-end_ts) for both SH7095 CPU instances. */
  SH7095_AdjustTS(&CPU[0], -end_ts);
  SH7095_AdjustTS(&CPU[1], -end_ts);
- (void)c;
 
  espec->MasterCycles  = (int64_t)end_ts * cur_clock_div;
  espec->SoundBufSize += IBufferCount;
@@ -1706,7 +1713,132 @@ void Emulate(struct EmulateSpecStruct* espec_arg)
   * can also manage Backup RAM directly via RETRO_MEMORY_SAVE_RAM. */
  if(CART_GetClearNVDirty())
   CartNV_Dirty = true;
+
+ frame_open = false;
 }
+
+unsigned Emulate_Run(struct EmulateSpecStruct* espec_arg)
+{
+ int32_t end_ts;
+ unsigned ret = 0;
+
+ espec = espec_arg;
+ link_exit = false;
+ frame_exit = false;
+
+ if(!frame_open)
+  Emulate_BeginFrame();
+ else if(frame_reload)
+ {
+  /* A state loaded inside the frame: the renderer resumes where it was. */
+  SMPC_ApplyClockDivisor();
+  CART_SetCPUClock(EmulatedSS.MasterClock / ((int64_t)1 << 32), cur_clock_div);
+  VDP2REND_ResumeFrame(espec, frame_out_line, frame_prog_valid);
+ }
+ frame_reload = false;
+
+ /* The link driver's first deadline in this piece of the frame. It may end
+  * the run here, before the CPUs move. */
+ if(sci_drv && sci_drv->deadline)
+  events[SS_EVENT_LINK].event_time = sci_drv->deadline(frame_resume_ts);
+ else
+  events[SS_EVENT_LINK].event_time = SS_EVENT_DISABLED_TS;
+ if(link_exit)
+  return SS_RUN_STOPPED;
+
+ SH2_InterleaveQuantum = setting_sh2_interleave;
+ SH2_FastDMAEvents = (setting_sh2_interleave != 0);
+ if (NeedEmuICache)
+  end_ts = RunLoop_ICache(espec, frame_resume_ts);
+ else
+  {
+   if(setting_sh2_jit && SH2JIT_Available())
+    end_ts = RunLoop_NoICache_JIT(espec, frame_resume_ts);
+   else
+    end_ts = RunLoop_NoICache(espec, frame_resume_ts);
+  }
+ assert(end_ts >= 0);
+
+ if(frame_exit)
+ {
+  Emulate_EndFrame(end_ts);
+  ret |= SS_RUN_FRAME;
+ }
+ else
+  frame_resume_ts = end_ts;
+
+ if(link_exit)
+  ret |= SS_RUN_STOPPED;
+
+ return ret;
+}
+
+void Emulate(struct EmulateSpecStruct* espec_arg)
+{
+ while(!(Emulate_Run(espec_arg) & SS_RUN_FRAME))
+  ;
+}
+
+/* The frame-scoped state a savestate taken inside a video frame needs, in
+ * the LINK section with the driver's own. */
+static void Emulate_LinkStateAction(StateMem* sm, const unsigned load)
+{
+ static uint8_t link_blob[SS_LINK_STATE_BYTES];
+ uint64_t link_base = link_frame_base;
+ uint8_t open = frame_open;
+ int32_t resume_ts = frame_resume_ts;
+ int32_t clock_div = cur_clock_div;
+ uint8_t midsync = AllowMidSync;
+ int32_t sound_ts = SOUND_GetLastTS();
+ uint32_t out_line = 0;
+ uint8_t prog_valid = 0;
+ SFORMAT LinkRegs[] =
+ {
+  SFVARN(link_base, "base"),
+  SFVARN(open, "open"),
+  SFVARN(resume_ts, "resume_ts"),
+  SFVARN(clock_div, "clock_div"),
+  SFVARN(midsync, "midsync"),
+  SFVARN(sound_ts, "sound_ts"),
+  SFVARN(out_line, "out_line"),
+  SFVARN(prog_valid, "prog_valid"),
+  SFPTR8N(link_blob, SS_LINK_STATE_BYTES, "driver"),
+  SFEND
+ };
+
+ memset(link_blob, 0, sizeof(link_blob));
+ if(!load)
+ {
+  SS_LinkDriverStateSave(link_blob);
+  if(frame_open && frame_reload)
+  {
+   /* Loaded and not yet resumed: the renderer still stands elsewhere. */
+   out_line = frame_out_line;
+   prog_valid = frame_prog_valid;
+  }
+  else if(frame_open)
+   VDP2REND_GetFrame(&out_line, &prog_valid);
+ }
+ if(!MDFNSS_StateAction(sm, load, false, LinkRegs, "LINK", true) || !load)
+  return;
+
+ /* A state without the section (an older one, or one saved with no frame
+  * open) is at a frame edge with nothing on the wire. */
+ link_frame_base = link_base;
+ frame_open = open != 0;
+ frame_resume_ts = resume_ts;
+ if(frame_open)
+ {
+  cur_clock_div = clock_div;
+  AllowMidSync = midsync != 0;
+  SOUND_SetLastTS(sound_ts);
+  frame_out_line = out_line;
+  frame_prog_valid = prog_valid;
+  frame_reload = true;
+ }
+ SS_LinkDriverStateLoad(link_blob);
+}
+
 
 /* ===================================================================
  * InitCommon / SS_Reset / Cleanup / CloseGame
@@ -2755,28 +2887,12 @@ int LibRetro_StateAction(StateMem* sm, const unsigned load)
    SOUND_StateAction(sm, load, false);
    CART_StateAction(sm, load, false);
 
-   /* The link cable: its clock and the driver's queue, horizon and grant. A
-    * group rollback restores the bus to the same frame edge, so with frame
-    * edges on a load puts these back verbatim; otherwise the clock keeps
-    * running forward, as it always has, and the driver forgets what was in
-    * flight (link_sci_reanchor). Optional: older states have no LINK. */
-   {
-      static uint8_t link_blob[SS_LINK_STATE_BYTES];
-      uint64_t link_base = link_frame_base;
-      SFORMAT LinkRegs[] =
-      {
-         SFVARN(link_base, "base"),
-         SFPTR8N(link_blob, SS_LINK_STATE_BYTES, "driver"),
-         SFEND
-      };
-
-      memset(link_blob, 0, sizeof(link_blob));
-      if(!load)
-         SS_LinkDriverStateSave(link_blob);
-      MDFNSS_StateAction(sm, load, false, LinkRegs, "LINK", true);
-      if(load && link_frame_edges && SS_LinkDriverStateLoad(link_blob))
-         link_frame_base = link_base;
-   }
+   /* The link port: its clock, the driver's queue, promise and grant, and,
+    * for a retro_run that ended inside a video frame, where the frame stood
+    * and the picture so far. Restored as saved: a load is never a reason to
+    * forget what is on the wire. Optional: older states have no LINK. */
+   Emulate_LinkStateAction(sm, load);
+   SS_LinkVideoStateAction(sm, load);
 
    if(load)
       memcpy(BackupRAM_StateHelper, BackupRAM, sizeof(BackupRAM));

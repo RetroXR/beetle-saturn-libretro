@@ -1,0 +1,25 @@
+# Two Saturns on the Link Cable (saturn-sci), each booting the same disc
+# with no input: an idle proof of the link interface v1 port, since the
+# disc bound here does not talk on the cable. Every retro_run covers one
+# progressive NTSC frame of master-clock time, 29198260 ticks at
+# 1746818182 Hz, wherever that ends in a video frame, so the save below is
+# taken inside a video frame.
+#
+# Bind `ss` to mednafen_saturn_libretro.so, `disc` to an NTSC disc image and
+# `bios` to a folder holding sega_101.bin and mpr-17933.bin.
+system bios
+console 0 core=ss rom=disc
+console 1 core=ss rom=disc
+option 0 beetle_saturn_link_cable enabled
+option 1 beetle_saturn_link_cable enabled
+option 0 beetle_saturn_netplay_deterministic enabled
+option 1 beetle_saturn_netplay_deterministic enabled
+0 cable 0:0 1:0
+120 checkpoint boot
+300 save mid
+300 checkpoint mid
+400 uncable 0:0
+460 cable 0:0 1:0
+520 reset 1
+580 checkpoint last
+600 end

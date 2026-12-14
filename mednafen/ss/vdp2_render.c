@@ -5497,6 +5497,38 @@ void VDP2REND_StartFrame(struct EmulateSpecStruct* espec_arg, const bool clock28
  espec->DisplayRect.h = (LineVisLast + 1 - LineVisFirst) << espec->InterlaceOn;
 }
 
+/* Every line queued so far drawn, as VDP2REND_EndFrame waits for them. */
+static void VDP2REND_DrainLines(void)
+{
+#ifdef WANT_THREADING
+ while (MDFN_UNLIKELY(VDP2_ATOMIC_LOAD_ACQ(DrawFinishCount) != Prod.DrawPushLocal))
+ {
+  int key = retro_eventcount_prepare_wait(&DrainEvent);
+  WakeConsumer();
+  if (VDP2_ATOMIC_LOAD_ACQ(DrawFinishCount) != Prod.DrawPushLocal)
+   retro_eventcount_commit_wait(&DrainEvent, key);
+  else
+   retro_eventcount_cancel_wait(&DrainEvent);
+ }
+#endif
+}
+
+void VDP2REND_GetFrame(uint32_t* next_out_line, uint8_t* prog_valid)
+{
+ VDP2REND_DrainLines();
+ *next_out_line = NextOutLine;
+ *prog_valid = (ProgressiveLineStateValid[0] ? 1 : 0) | (ProgressiveLineStateValid[1] ? 2 : 0);
+}
+
+void VDP2REND_ResumeFrame(struct EmulateSpecStruct* espec_arg, uint32_t next_out_line, uint8_t prog_valid)
+{
+ VDP2REND_DrainLines();
+ espec = espec_arg;
+ NextOutLine = next_out_line;
+ ProgressiveLineStateValid[0] = (prog_valid & 1) != 0;
+ ProgressiveLineStateValid[1] = (prog_valid & 2) != 0;
+}
+
 void VDP2REND_EndFrame(void)
 {
 #ifdef WANT_THREADING

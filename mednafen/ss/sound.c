@@ -377,6 +377,16 @@ void SOUND_AdjustTS(const int32_t delta)
  lastts += delta;
 }
 
+int32_t SOUND_GetLastTS(void)
+{
+ return lastts;
+}
+
+void SOUND_SetLastTS(int32_t ts)
+{
+ lastts = ts;
+}
+
 void SOUND_Reset(bool powering_up)
 {
  SS_SCSP_Reset(&SCSP, powering_up);
