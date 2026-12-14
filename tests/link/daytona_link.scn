@@ -1,0 +1,48 @@
+# Two Saturns race each other in Daytona USA Circuit Edition (Japan)'s Link
+# Battle over the Link Cable (saturn-sci). Both press Start through the
+# opening, choose LINK BATTLE on the title menu and confirm; console 1 does
+# everything two seconds after console 0, so console 0 is waiting for a
+# challenger when console 1 joins. Both then go through the shared course and
+# car selection and start the race, holding the accelerator, console 1
+# steering as well.
+# The save is taken in the car selection with a byte on the wire; once the
+# race has run a while the cable is pulled and plugged back, and console 1
+# is reset.
+#
+# The expect lines read work RAM bytes that hold each console's side of the
+# link: 0 on both before the link is made, then 1 on the console that waited
+# and 0 on the one that joined. Swapping which console waits swaps them, and
+# both consoles run the same inputs but for their timing, so only the bytes
+# the consoles exchanged over the cable can tell them apart.
+#
+# Bind `ss` to mednafen_saturn_libretro.so, `day` to Daytona USA - Circuit
+# Edition (Japan) as a CHD, and `bios` to a folder holding sega_101.bin and
+# mpr-17933.bin.
+system bios
+console 0 core=ss rom=day
+console 1 core=ss rom=day
+option 0 beetle_saturn_link_cable enabled
+option 1 beetle_saturn_link_cable enabled
+option 0 beetle_saturn_netplay_deterministic enabled
+option 1 beetle_saturn_netplay_deterministic enabled
+input 0 0 daytona_link_c0.inp
+input 1 0 daytona_link_c1.inp
+0 cable 0:0 1:0
+2400 checkpoint title
+2400 expect 0 system 1127417 0
+2400 expect 1 system 1127417 0
+3000 checkpoint waiting
+4400 checkpoint course
+4400 expect 0 system 1127417 1
+4400 expect 1 system 1127417 0
+4480 save mid
+4480 checkpoint in_flight
+5500 checkpoint race
+5700 checkpoint raced
+5700 expect 0 system 1127417 1
+5700 expect 1 system 1127417 0
+5800 uncable 0:0
+5860 cable 0:0 1:0
+5920 reset 1
+6050 checkpoint last
+6100 end
