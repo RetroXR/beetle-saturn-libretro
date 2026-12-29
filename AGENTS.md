@@ -55,3 +55,5 @@ ever edited in this core.
   local and mapped, with short frontend reads.
 - `sh tools/mapped_readahead_test.sh` - the mapped read-ahead.
 - `sh tools/save_writer_test.sh` - the save writer.
+- `tools/mission_stick_test.c` (its command is at its top) - the Mission
+  Stick from input.c to the bytes the SMPC reads.
